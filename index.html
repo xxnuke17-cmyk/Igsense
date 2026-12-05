@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>iGSense Pro</title>
+<style>
+  body{margin:0;background:#0b0b0f;color:#fff;font-family:system-ui,Arial,sans-serif}
+  .wrap{max-width:460px;margin:0 auto;padding:20px}
+  h1{font-size:26px;margin:0 0 6px}
+  .warn{color:#e0a800;font-size:12px;margin-bottom:16px}
+  .card{background:#16161d;border-radius:14px;padding:16px;margin-bottom:14px}
+  .label{color:#9aa0aa;font-size:13px;margin-bottom:4px}
+  .big{font-size:64px;font-weight:700;line-height:1.1}
+  .unit{color:#9aa0aa;font-size:16px}
+  .note{color:#ff8a65;margin-top:8px;min-height:1.2em}
+  .row{font-size:16px;margin:3px 0}
+  .status{color:#9aa0aa;text-align:center;margin:8px 0}
+  button{width:100%;background:#e0a800;color:#000;font-weight:700;font-size:16px;border:0;border-radius:12px;padding:14px;cursor:pointer}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>iGSense Pro</h1>
+  <div class="warn">Prototype. Not a medical device. The model is trained on synthetic data.</div>
+
+  <div class="card">
+    <div class="label">Estimated glucose</div>
+    <div class="big" id="glucose">--</div>
+    <div class="unit">mg/dL</div>
+    <div class="note" id="note"></div>
+  </div>
+
+  <div class="card">
+    <div class="label">Sensor</div>
+    <div class="row">IR: <span id="ir">--</span></div>
+    <div class="row">Skin temp: <span id="temp">--</span></div>
+    <div class="row">Finger: <span id="finger">--</span></div>
+    <div class="row">Battery: <span id="batt">n/a</span></div>
+  </div>
+
+  <div class="status" id="status">Disconnected</div>
+  <button id="btn">Connect</button>
+</div>
+
+<script>
+const SERVICE_UUID = 'a1b2c3d4-0001-4a5b-9c1d-1a2b3c4d5e6f';
+const CHAR_UUID    = 'a1b2c3d4-0002-4a5b-9c1d-1a2b3c4d5e6f';
+const MIN_IR_FINGER = 30000;
+const TEMP_PLAUSIBLE = [25, 40];
+const SMOOTH_N = 5;
+const P = {"model_version": "poly2-synthetic-v1", "scaler_min": [44532.0, 29.890625], "scaler_max": [47601.0, 36.1328125], "coef": [269.85805097305956, -600.6100805487605, 367.5714862052218, 323.49093635133465, -402.8257482431048, 126.71332528642651], "train_range": {"ir_amp": [44532.0, 47611.0], "skin_temp_c": [29.890625, 36.1328125]}};
+
+// ---- pure logic (tested outside the browser) ----
+function crc8(bytes) {
+  let c = 0;
+  for (const b of bytes) {
+    c ^= b;
+    for (let i = 0; i < 8; i++) c = (c & 0x80) ? (((c << 1) ^ 0x07) & 0xff) : ((c << 1) & 0xff);
+  }
+  return c;
+}
+function parsePacket(dv) {
+  if (dv.byteLength !== 12) return null;
+  const bytes = new Uint8Array(dv.buffer, dv.byteOffset, 12);
+  if (crc8(bytes.subarray(0, 11)) !== bytes[11]) return null;
+  const flags = bytes[1], t100 = dv.getInt16(8, true);
+  return {
+    finger: !!(flags & 1), error: !!(flags & 4),
+    seq: dv.getUint16(2, true), ir: dv.getUint32(4, true),
+    temp: t100 === -32768 ? null : t100 / 100,
+    battery: bytes[10] === 0xff ? null : bytes[10],
+  };
+}
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+function predictLocal(ir, temp) {
+  const irC = clamp(ir, P.train_range.ir_amp[0], P.train_range.ir_amp[1]);
+  const tC = clamp(temp, P.train_range.skin_temp_c[0], P.train_range.skin_temp_c[1]);
+  const x1 = (irC - P.scaler_min[0]) / (P.scaler_max[0] - P.scaler_min[0]);
+  const x2 = (tC - P.scaler_min[1]) / (P.scaler_max[1] - P.scaler_min[1]);
+  const terms = [1, x1, x2, x1 * x1, x1 * x2, x2 * x2];
+  const g = terms.reduce((a, t, i) => a + P.coef[i] * t, 0);
+  return { glucose: g, clamped: irC !== ir || tC !== temp };
+}
+const median = (a) => { const s = [...a].sort((x, y) => x - y), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
+// ---- end pure logic ----
+
+const $ = (id) => document.getElementById(id);
+let history = [], device = null;
+
+function onPacket(dv) {
+  const r = parsePacket(dv);
+  if (!r) return;
+  $('ir').textContent = r.ir;
+  $('temp').textContent = r.temp === null ? '--' : r.temp.toFixed(2) + ' °C';
+  $('finger').textContent = r.finger ? 'yes' : 'no';
+  $('batt').textContent = r.battery === null ? 'n/a' : r.battery + '%';
+  if (!r.finger || r.error || r.temp === null || r.ir < MIN_IR_FINGER) {
+    history = []; $('glucose').textContent = '--';
+    $('note').textContent = !r.finger || r.ir < MIN_IR_FINGER ? 'Place your finger on the sensor' : 'Sensor error';
+    return;
+  }
+  if (r.temp < TEMP_PLAUSIBLE[0] || r.temp > TEMP_PLAUSIBLE[1]) { $('note').textContent = 'Skin temperature out of range'; return; }
+  const { glucose, clamped } = predictLocal(r.ir, r.temp);
+  $('note').textContent = clamped ? 'Input was outside the training range (clamped)' : '';
+  history = [...history, glucose].slice(-SMOOTH_N);
+  $('glucose').textContent = Math.round(median(history));
+}
+
+async function connect() {
+  if (!navigator.bluetooth) {
+    $('status').textContent = 'Web Bluetooth is not supported in this browser (use Chrome/Edge, or Bluefy on iPhone)';
+    return;
+  }
+  try {
+    $('status').textContent = 'Choose the device...';
+    device = await navigator.bluetooth.requestDevice({ filters: [{ services: [SERVICE_UUID] }] });
+    device.addEventListener('gattserverdisconnected', () => {
+      $('status').textContent = 'Disconnected'; $('btn').textContent = 'Connect'; $('glucose').textContent = '--';
+    });
+    $('status').textContent = 'Connecting...';
+    const server = await device.gatt.connect();
+    const svc = await server.getPrimaryService(SERVICE_UUID);
+    const ch = await svc.getCharacteristic(CHAR_UUID);
+    ch.addEventListener('characteristicvaluechanged', (e) => onPacket(e.target.value));
+    await ch.startNotifications();
+    $('status').textContent = 'Connected'; $('btn').textContent = 'Disconnect';
+  } catch (e) {
+    $('status').textContent = 'Error: ' + e.message;
+  }
+}
+function disconnect() { if (device && device.gatt.connected) device.gatt.disconnect(); }
+$('btn').addEventListener('click', () => (device && device.gatt && device.gatt.connected) ? disconnect() : connect());
+</script>
+</body>
+</html>
